@@ -44,42 +44,6 @@ func ValidateToken(token string) (*toolkit.TokenPayload, error) {
 package main
 import "github.com/alabuta-source/toolkit"
 
-func SendEmail(to string, subject string, body string) error {
-    config := &toolkit.EmailSenderConfig{
-        Password:     "test123",
-        From:         "some@test.com",
-        ServerConfig: "smtp.gmail.com",
-        Port:         123,
-    }
-	
-    emailSender := toolkit.NewEmailSender(config)
-    return emailSender.SendEmail(to, subject, body)
-}
-```
-
-### Using Email sender with template
-```go  
-package main
-import "github.com/alabuta-source/toolkit"
-
-func SendWellComeEmailWithTemplate(to string, subject string, templatePath string, username string, url string) error {
-    config := &toolkit.EmailSenderConfig{
-        Password:     "test123",
-        From:         "some@test.com",
-        ServerConfig: "smtp.gmail.com",
-        Port:         123,
-    }
-	
-    body := &toolkit.EmailTemplateBody{
-        Name: username,
-        URL:  url,
-    }
-    
-    emailSender := toolkit.NewEmailSender(config)
-    return emailSender.SendEmailWithSimpleTemplate(to, subject, templatePath, body)
-}
-```
-
 ### ### Upload file using GCP Waitress
 ```go
 package main
@@ -187,3 +151,61 @@ func main() {
 ```
 
 
+
+### Images in a private AWS bucket
+```go
+package main
+
+import (
+    "net/http"
+
+    "github.com/alabuta-source/toolkit/aws"
+    "github.com/gin-gonic/gin"
+)
+
+// Leave AccessKey and SecretKey empty to use the default AWS chain (environment variables, IAM role).
+var bucket, _ = aws.NewAwsBucket(&aws.BucketConfig{
+    BucketName: "my-bucket",
+    Region:     "sa-east-1",
+})
+
+// The dashboard uploads the image. Persist the returned Key, never the URL: the URL is presigned and expires.
+func uploadBanner(c *gin.Context) {
+    file, header, err := c.Request.FormFile("file")
+    if err != nil {
+        c.JSON(http.StatusBadRequest, err.Error())
+        return
+    }
+
+    object, err := bucket.Upload(c, &aws.UploadParams{Folder: "banners", File: file, FileHeader: header})
+    if err != nil {
+        // aws.ErrInvalidContentType and aws.ErrFileTooLarge are the client's fault
+        c.JSON(http.StatusBadRequest, err.Error())
+        return
+    }
+    c.JSON(http.StatusCreated, object) // {"key": "banners/<uuid>.png", "url": "...", "expires_at": "..."}
+}
+
+// The app reads the keys you persisted, with their presigned URLs. SignURLs makes no call to the bucket.
+func listBanners(c *gin.Context) {
+    keys := []string{"banners/a.png", "banners/b.webp"} // from your database, in your order
+    objects, err := bucket.SignURLs(c, keys)
+    if err != nil {
+        c.JSON(http.StatusInternalServerError, err.Error())
+        return
+    }
+    c.JSON(http.StatusOK, objects)
+}
+```
+
+A URL stays the same for half of `URLExpiration` (24h by default), so the app can cache an image by its URL.
+`GetFile` also checks that the image exists, `ListFolder` lists a folder newest first and `DeleteFile` removes an image.
+
+### Releases
+Each Go module has its own tags, prefixed with its directory: `v1.9.0` for the root module, `aws/v1.0.0` for
+`github.com/alabuta-source/toolkit/aws`. The pipeline creates them, only for the modules a pull request changed:
+
+- every push to a pull request into `main` tags `aws/v0.0.N-<branch>`, to try it with
+  `go get github.com/alabuta-source/toolkit/aws@aws/v0.0.N-<branch>`
+- the merge tags the next version and publishes a GitHub release: a `major`, `minor` or `patch` label decides the step,
+  otherwise a `feature/` branch is a minor and anything else a patch

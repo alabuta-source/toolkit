@@ -1,0 +1,194 @@
+name: Pipeline
+
+# One run per push to a pull request into main: tests, then a test tag. Once the pull request is merged, the release
+# tag and the GitHub release. Each stage waits for the one before and is skipped if it failed, so no tag is ever
+# pushed from code that did not pass the tests.
+#
+# This repository holds several Go modules, and Go versions each one by its own tags, prefixed with its directory:
+# the root module is github.com/alabuta-source/toolkit and takes vX.Y.Z, the aws module is
+# github.com/alabuta-source/toolkit/aws and takes aws/vX.Y.Z, and so on. A pull request tags only the modules it
+# changed, meaning a .go, go.mod or go.sum file inside the module (documentation and CI publish nothing):
+#
+#   PR opened or pushed   ->  {module/}v0.0.N-{branch}, N one past the last tag of that module and branch
+#                             (v0.0.1 on the first push). `go get .../aws@aws/v0.0.2-my-branch` tests it elsewhere.
+#   PR merged             ->  {module/}vX.Y.Z on the merge commit, one step above the last release of that module
+#                             (v1.0.0 for its first), published as a GitHub release
+#
+# The step of a release comes from the pull request: a `major`, `minor` or `patch` label wins, otherwise a feature/
+# branch is a minor and anything else a patch. A major also needs the module path to end in the new major (/v2),
+# as Go requires; the pipeline refuses it otherwise.
+#
+# No tag ever moves. The Go module proxy and the checksum database keep the first content they see for a version, so
+# a moved tag would fail with a checksum mismatch for everyone who resolves it afterwards. A test tag is a pre-release
+# of v0.0.N, so `go get @latest` never picks it.
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: write
+
+# One run at a time per branch, and none cancelled: two pushes in a row must get two numbers, in order, and the
+# merge must not overtake the last test tag.
+concurrency:
+  group: pipeline-${{ github.head_ref }}
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    if: github.event.action != 'closed'
+    uses: ./.github/workflows/tests.yml
+
+  # Pull requests from forks and from Dependabot run with a read-only token, so they are tested but not tagged.
+  test-tag:
+    needs: tests
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Tag the changed modules
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.head_ref }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/modules.sh
+          git fetch --tags --force --quiet
+
+          # The last segment of the branch as one semver pre-release identifier: feature/aws-banners gives
+          # aws-banners. An all-digit identifier may not start with 0 in semver, hence the prefix.
+          SUFFIX=$(printf '%s' "${HEAD##*/}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//' | cut -c1-100)
+          if [ -z "$SUFFIX" ]; then
+            echo "::error::Could not build a tag suffix from the branch $HEAD"
+            exit 1
+          fi
+          if [[ "$SUFFIX" =~ ^[0-9]+$ ]]; then
+            SUFFIX="branch-$SUFFIX"
+          fi
+
+          # Assigned first, so a failing git diff stops the job instead of tagging nothing.
+          MODULES=$(changed_modules "$BASE" "$SHA")
+          TAGS=()
+          for module in $MODULES; do
+            prefix=$(tag_prefix "$module")
+            # A re-run on the same commit keeps the tag it already has.
+            if [ -n "$(git tag --points-at "$SHA" -l "${prefix}v0.0.*-${SUFFIX}")" ]; then
+              continue
+            fi
+
+            LAST=0
+            while read -r existing; do
+              [ -z "$existing" ] && continue
+              number=${existing#"${prefix}v0.0."}
+              number=${number%-"$SUFFIX"}
+              if [[ "$number" =~ ^[0-9]+$ ]] && [ "$number" -gt "$LAST" ]; then
+                LAST=$number
+              fi
+            done < <(git tag -l "${prefix}v0.0.*-${SUFFIX}")
+            TAGS+=("${prefix}v0.0.$((LAST + 1))-${SUFFIX}")
+          done
+
+          push_tags "$SHA" "${TAGS[@]}"
+
+  release-tag:
+    if: github.event.action == 'closed' && github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.tag.outputs.tags }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      - name: Tag the changed modules
+        id: tag
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR: ${{ github.event.pull_request.number }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/modules.sh
+          git fetch --tags --force --quiet
+          # The branch may already be deleted; the pull request keeps its commits.
+          git fetch --quiet origin "refs/pull/${PR}/head"
+
+          has_label() { jq -e --arg label "$1" 'index($label) != null' <<<"$LABELS" >/dev/null; }
+          if has_label major; then
+            BUMP=major
+          elif has_label minor; then
+            BUMP=minor
+          elif has_label patch; then
+            BUMP=patch
+          elif [[ "$HEAD" == feature/* ]]; then
+            BUMP=minor
+          else
+            BUMP=patch
+          fi
+          echo "Step: \`$BUMP\`" >> "$GITHUB_STEP_SUMMARY"
+
+          MODULES=$(changed_modules "$BASE" "$HEAD_SHA")
+          TAGS=()
+          TAGGED=()
+          for module in $MODULES; do
+            prefix=$(tag_prefix "$module")
+
+            # A re-run of this job keeps the version it already released and publishes it again.
+            existing=$(git tag --points-at "$SHA" -l "${prefix}v*" | sed "s|^${prefix}||" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+            if [ -n "$existing" ]; then
+              TAGGED+=("${prefix}${existing}")
+              continue
+            fi
+
+            last=$(git tag -l "${prefix}v*" | sed "s|^${prefix}||" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+
+            if [ -z "$last" ]; then
+              version="v1.0.0"
+            else
+              IFS=. read -r major minor patch <<<"${last#v}"
+              case "$BUMP" in
+                major) version="v$((major + 1)).0.0" ;;
+                minor) version="v${major}.$((minor + 1)).0" ;;
+                patch) version="v${major}.${minor}.$((patch + 1))" ;;
+              esac
+            fi
+
+            new_major=${version#v}
+            new_major=${new_major%%.*}
+            if [ "$new_major" -ge 2 ]; then
+              path=$(awk '/^module / {print $2}' "$module/go.mod")
+              if [[ "$path" != */v"$new_major" ]]; then
+                echo "::error::$module would be released as $version, but Go needs its module path ($path) to end in /v$new_major first"
+                exit 1
+              fi
+            fi
+
+            TAGS+=("${prefix}${version}")
+          done
+
+          push_tags "$SHA" "${TAGS[@]}"
+          TAGGED+=("${TAGS[@]}")
+          echo "tags=${TAGGED[*]}" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: release-tag
+    if: needs.release-tag.outputs.tags != ''
+    uses: ./.github/workflows/release.yml
+    with:
+      tags: ${{ needs.release-tag.outputs.tags }}
+    secrets: inherit

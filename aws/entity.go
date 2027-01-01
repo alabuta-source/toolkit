@@ -23,10 +23,17 @@ type Object struct {
 }
 
 type BucketConfig struct {
+	// AccessKey and SecretKey are static credentials. Leave both empty to use the default AWS chain:
+	// environment variables, shared config files and the IAM role of the machine.
 	AccessKey  string
 	SecretKey  string
 	BucketName string
 	Region     string
 	// URLExpiration is how long a presigned URL stays valid. Defaults to 24h, max 7 days.
 	URLExpiration time.Duration
+	// MaxFileSize is the largest image Upload accepts, in bytes. Defaults to 4MB, max 20MB.
+	MaxFileSize int64
+	// CacheControl is saved with every image and returned when it is downloaded.
+	// Defaults to a one-year immutable cache: a key is never reused, so its content never changes.
+	CacheControl string
 }

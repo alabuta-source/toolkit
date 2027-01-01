@@ -1,0 +1,64 @@
+name: Release
+
+# The release stage: publishes each tag it is given as a GitHub release. The pipeline calls it last, once a pull
+# request is merged and the release tags of the modules it changed were pushed.
+#
+# Each module has its own tags, so the notes of a release start at the previous release of the same module. Only
+# the root module is marked Latest: the repository has a single Latest release, and it names the toolkit itself.
+# A tag this pipeline pushes never moves, so a release always describes the code the Go module proxy serves.
+on:
+  workflow_call:
+    inputs:
+      tags:
+        description: The tags to publish, separated by spaces, e.g. "v1.9.0 aws/v1.0.0"
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Publish the releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAGS: ${{ inputs.tags }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force --quiet
+
+          for tag in $TAGS; do
+            if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+              echo "Release already published: \`$tag\`" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            prefix=""
+            if [[ "$tag" == */* ]]; then
+              prefix="${tag%/*}/"
+            fi
+            previous=$(git tag -l "${prefix}v*" | sed "s|^${prefix}||" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V | awk -v current="${tag#"$prefix"}" '$0 == current {print previous; exit} {previous = $0}' || true)
+
+            args=(--repo "$REPO" --title "$tag" --generate-notes)
+            if [ -n "$previous" ]; then
+              args+=(--notes-start-tag "${prefix}${previous}")
+            fi
+            if [ -z "$prefix" ]; then
+              args+=(--latest)
+            else
+              args+=(--latest=false)
+            fi
+
+            gh release create "$tag" "${args[@]}"
+            echo "Release published: \`$tag\`" >> "$GITHUB_STEP_SUMMARY"
+          done
