@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	defaultMaxFileSize   int64 = 4 << 20 // 4MB
+	defaultMaxFileSize   int64 = 4 << 20  // 4MB
 	maxFileSizeLimit     int64 = 20 << 20 // 20MB, above any image the app should download
 	defaultURLExpiration       = 24 * time.Hour
 	maxURLExpiration           = 7 * 24 * time.Hour // SigV4 limit

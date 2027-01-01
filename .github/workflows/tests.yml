@@ -61,9 +61,17 @@ jobs:
       - name: Check go version
         run: go version
 
-      # Only the packages of this module: the root module would otherwise also read the nested ones.
+      # The files of this module only: gofmt walks a directory recursively, so the root module would also read the
+      # nested ones.
       - name: Go Format
-        run: test -z "$(gofmt -s -l $(go list -f '{{.Dir}}' ./...))"
+        run: |
+          FILES=$(go list -f '{{$dir := .Dir}}{{range .GoFiles}}{{$dir}}/{{.}} {{end}}{{range .TestGoFiles}}{{$dir}}/{{.}} {{end}}{{range .XTestGoFiles}}{{$dir}}/{{.}} {{end}}' ./...)
+          UNFORMATTED=$(gofmt -s -l $FILES)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "::error::Run gofmt -s -w on:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
 
       - name: Go Tidy
         run: go mod tidy && git diff --exit-code -- go.mod go.sum
