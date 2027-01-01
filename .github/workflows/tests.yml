@@ -1,0 +1,87 @@
+name: Tests
+
+# The test stage, once per Go module of the repository. It runs on its own for every push to main, and is called by
+# the pipeline as its first step, so a pull request is tested the same way before any tag is pushed.
+#
+# The modules are found from their go.mod files, so a new module is tested without editing this file.
+on:
+  workflow_call:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  modules:
+    runs-on: ubuntu-latest
+    outputs:
+      modules: ${{ steps.find.outputs.modules }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Find the modules
+        id: find
+        run: |
+          set -euo pipefail
+          MODULES=$(find . -name go.mod -not -path './.git/*' -exec dirname {} \; | sed 's|^\./||' | sort | jq -R . | jq -sc .)
+          echo "modules=$MODULES" >> "$GITHUB_OUTPUT"
+          echo "Modules: \`$MODULES\`" >> "$GITHUB_STEP_SUMMARY"
+
+  tests:
+    needs: modules
+    name: ${{ matrix.module == '.' && 'toolkit' || matrix.module }}
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.modules.outputs.modules) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+          cache: true
+
+      - name: Check go version
+        run: go version
+
+      # Only the packages of this module: the root module would otherwise also read the nested ones.
+      - name: Go Format
+        run: test -z "$(gofmt -s -l $(go list -f '{{.Dir}}' ./...))"
+
+      - name: Go Tidy
+        run: go mod tidy && git diff --exit-code -- go.mod go.sum
+
+      - name: Go Mod Verify
+        run: go mod verify
+
+      # golangci-lint v2.9.0, the version the other Go projects pin, is built with Go 1.26 and refuses modules that
+      # target Go 1.27. go vet runs until a golangci-lint built with 1.27 is pinned.
+      - name: Go Vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go clean -testcache && go test -race -count=1 -cover -coverprofile=coverage.out ./...
+
+      - name: Publish coverage summary
+        env:
+          MODULE: ${{ matrix.module }}
+        run: |
+          TOTAL=$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}')
+          echo "## $MODULE coverage: \`${TOTAL:-no tests}\`" >> "$GITHUB_STEP_SUMMARY"

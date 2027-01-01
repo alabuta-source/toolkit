@@ -17,9 +17,11 @@ import (
 )
 
 const (
-	multipartMaxLength   int64 = 4 << 20 // 4MB
+	defaultMaxFileSize   int64 = 4 << 20 // 4MB
+	maxFileSizeLimit     int64 = 20 << 20 // 20MB, above any image the app should download
 	defaultURLExpiration       = 24 * time.Hour
 	maxURLExpiration           = 7 * 24 * time.Hour // SigV4 limit
+	defaultCacheControl        = "max-age=31536000, immutable"
 	sniffLength                = 512
 )
 
@@ -28,7 +30,7 @@ var (
 	ErrInvalidFolder      = errors.New("invalid folder, use letters, numbers, '-' or '_' separated by '/'")
 	ErrInvalidKey         = errors.New("invalid file key")
 	ErrInvalidContentType = errors.New("invalid Content-Type, here is the valid list ['image/png', 'image/jpeg', 'image/webp']")
-	ErrFileTooLarge       = fmt.Errorf("image too large, max len: %d [4MB]", multipartMaxLength)
+	ErrFileTooLarge       = errors.New("image too large")
 )
 
 // acceptedContentTypes maps the type detected from the file content to the key extension.

@@ -42,6 +42,7 @@ type fakeS3 struct {
 	putInputs    []*s3.PutObjectInput
 	putBodies    [][]byte
 	headErr      error
+	headCalls    int
 	listInputs   []*s3.ListObjectsV2Input
 	listPages    []*s3.ListObjectsV2Output
 	deleteInputs []*s3.DeleteObjectInput
@@ -55,6 +56,7 @@ func (f *fakeS3) PutObject(_ context.Context, params *s3.PutObjectInput, _ ...fu
 }
 
 func (f *fakeS3) HeadObject(_ context.Context, _ *s3.HeadObjectInput, _ ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	f.headCalls++
 	if f.headErr != nil {
 		return nil, f.headErr
 	}
@@ -86,9 +88,11 @@ func newTestBucket(fake *fakeS3, now *time.Time) *awsBucket {
 		signer: v4.NewSigner(func(so *v4.SignerOptions) {
 			so.DisableURIPathEscaping = true
 		}),
-		bucketName: "olm-images",
-		expiration: defaultURLExpiration,
-		now:        func() time.Time { return *now },
+		bucketName:   "olm-images",
+		expiration:   defaultURLExpiration,
+		maxFileSize:  defaultMaxFileSize,
+		cacheControl: defaultCacheControl,
+		now:          func() time.Time { return *now },
 	}
 }
 
@@ -117,6 +121,9 @@ func TestUploadSavesInsideFolderWithDetectedContentType(t *testing.T) {
 	}
 	if aws.ToString(input.ContentType) != "image/png" {
 		t.Errorf("content type must come from the content, got %q", aws.ToString(input.ContentType))
+	}
+	if aws.ToString(input.CacheControl) != defaultCacheControl {
+		t.Errorf("unexpected cache control %q", aws.ToString(input.CacheControl))
 	}
 	if !bytes.Equal(fake.putBodies[0], pngBytes) {
 		t.Error("the whole file must be uploaded from the start")
@@ -173,7 +180,7 @@ func TestUploadRejectsInvalidInput(t *testing.T) {
 	}{
 		"html":        {"banners", []byte("<html><body>hi</body></html>"), 0, ErrInvalidContentType},
 		"svg":         {"banners", []byte(`<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>`), 0, ErrInvalidContentType},
-		"too large":   {"banners", pngBytes, multipartMaxLength + 1, ErrFileTooLarge},
+		"too large":   {"banners", pngBytes, defaultMaxFileSize + 1, ErrFileTooLarge},
 		"no folder":   {"", pngBytes, 0, ErrInvalidFolder},
 		"only slash":  {"/", pngBytes, 0, ErrInvalidFolder},
 		"parent":      {"../banners", pngBytes, 0, ErrInvalidFolder},
@@ -227,18 +234,98 @@ func TestGetFile(t *testing.T) {
 	}
 }
 
+func TestUploadUsesTheConfiguredMaxFileSize(t *testing.T) {
+	fake := &fakeS3{}
+	now := windowStart()
+	bucket := newTestBucket(fake, &now)
+	bucket.maxFileSize = int64(len(pngBytes)) - 1
+	file, header := newFile(pngBytes)
+
+	_, err := bucket.Upload(context.Background(), &UploadParams{Folder: "banners", File: file, FileHeader: header})
+	if !errors.Is(err, ErrFileTooLarge) || !strings.Contains(err.Error(), fmt.Sprint(bucket.maxFileSize)) {
+		t.Fatalf("want ErrFileTooLarge naming the limit, got %v", err)
+	}
+
+	bucket.maxFileSize = int64(len(pngBytes))
+	file, header = newFile(pngBytes)
+	if _, err = bucket.Upload(context.Background(), &UploadParams{Folder: "banners", File: file, FileHeader: header}); err != nil {
+		t.Fatalf("a file at the limit must be accepted, got %v", err)
+	}
+}
+
+func TestSignURLDoesNotCallTheBucket(t *testing.T) {
+	fake := &fakeS3{}
+	now := windowStart().Add(time.Hour)
+	bucket := newTestBucket(fake, &now)
+
+	object, err := bucket.SignURL(context.Background(), "banners/a.png")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if fake.headCalls != 0 || len(fake.listInputs) != 0 {
+		t.Error("SignURL must not call the bucket")
+	}
+	if object.Key != "banners/a.png" || !strings.Contains(object.URL, "X-Amz-Signature=") {
+		t.Errorf("unexpected object %+v", object)
+	}
+	if !object.ExpiresAt.Equal(windowStart().Add(24 * time.Hour)) {
+		t.Errorf("unexpected expiration %s", object.ExpiresAt)
+	}
+
+	fromGet, _ := bucket.GetFile(context.Background(), "banners/a.png")
+	if fromGet.URL != object.URL {
+		t.Error("SignURL and GetFile must hand out the same URL inside a window")
+	}
+
+	for _, key := range []string{"", "/banners/a.png", "banners/", "../a.png"} {
+		if _, err = bucket.SignURL(context.Background(), key); !errors.Is(err, ErrInvalidKey) {
+			t.Errorf("key %q: want ErrInvalidKey, got %v", key, err)
+		}
+	}
+}
+
+func TestSignURLsKeepsTheOrder(t *testing.T) {
+	fake := &fakeS3{}
+	now := windowStart()
+	bucket := newTestBucket(fake, &now)
+	keys := []string{"banners/c.png", "banners/a.png", "banners/b.webp"}
+
+	objects, err := bucket.SignURLs(context.Background(), keys)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(objects) != len(keys) {
+		t.Fatalf("want %d objects, got %d", len(keys), len(objects))
+	}
+	for i, object := range objects {
+		if object.Key != keys[i] || !strings.Contains(object.URL, "/"+keys[i]+"?") {
+			t.Errorf("object %d: unexpected %+v", i, object)
+		}
+	}
+	if fake.headCalls != 0 {
+		t.Error("SignURLs must not call the bucket")
+	}
+
+	if _, err = bucket.SignURLs(context.Background(), []string{"banners/a.png", "../x.png"}); !errors.Is(err, ErrInvalidKey) {
+		t.Errorf("want ErrInvalidKey, got %v", err)
+	}
+	if objects, err = bucket.SignURLs(context.Background(), nil); err != nil || objects == nil || len(objects) != 0 {
+		t.Errorf("want an empty slice, got %v, %v", objects, err)
+	}
+}
+
 func TestListFolderReadsEveryPage(t *testing.T) {
 	fake := &fakeS3{listPages: []*s3.ListObjectsV2Output{
 		{
 			Contents: []types.Object{
 				{Key: aws.String("banners/"), Size: aws.Int64(0)},
-				{Key: aws.String("banners/a.png"), Size: aws.Int64(10)},
+				{Key: aws.String("banners/a.png"), Size: aws.Int64(10), LastModified: aws.Time(time.Unix(200, 0))},
 			},
 			IsTruncated:           aws.Bool(true),
 			NextContinuationToken: aws.String("next"),
 		},
 		{
-			Contents:    []types.Object{{Key: aws.String("banners/b.jpg"), Size: aws.Int64(20)}},
+			Contents:    []types.Object{{Key: aws.String("banners/b.jpg"), Size: aws.Int64(20), LastModified: aws.Time(time.Unix(100, 0))}},
 			IsTruncated: aws.Bool(false),
 		},
 	}}
@@ -263,6 +350,31 @@ func TestListFolderReadsEveryPage(t *testing.T) {
 	}
 	if aws.ToString(fake.listInputs[1].ContinuationToken) != "next" {
 		t.Error("the second page must use the continuation token")
+	}
+}
+
+func TestListFolderSortsNewestFirst(t *testing.T) {
+	fake := &fakeS3{listPages: []*s3.ListObjectsV2Output{{
+		Contents: []types.Object{
+			{Key: aws.String("banners/old.png"), LastModified: aws.Time(time.Unix(100, 0))},
+			{Key: aws.String("banners/tie-b.png"), LastModified: aws.Time(time.Unix(200, 0))},
+			{Key: aws.String("banners/new.png"), LastModified: aws.Time(time.Unix(300, 0))},
+			{Key: aws.String("banners/tie-a.png"), LastModified: aws.Time(time.Unix(200, 0))},
+		},
+		IsTruncated: aws.Bool(false),
+	}}}
+	now := windowStart()
+
+	objects, err := newTestBucket(fake, &now).ListFolder(context.Background(), "banners")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := []string{"banners/new.png", "banners/tie-a.png", "banners/tie-b.png", "banners/old.png"}
+	for i, object := range objects {
+		if object.Key != want[i] {
+			t.Fatalf("position %d: want %s, got %s", i, want[i], object.Key)
+		}
 	}
 }
 
@@ -339,8 +451,31 @@ func TestNewAwsBucketValidatesConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if service.(*awsBucket).expiration != defaultURLExpiration {
+	created := service.(*awsBucket)
+	if created.expiration != defaultURLExpiration {
 		t.Error("expiration must default to 24h")
+	}
+	if created.maxFileSize != defaultMaxFileSize || created.cacheControl != defaultCacheControl {
+		t.Errorf("unexpected defaults: max file size %d, cache control %q", created.maxFileSize, created.cacheControl)
+	}
+
+	custom := valid
+	custom.MaxFileSize = 10 << 20
+	custom.CacheControl = "no-cache"
+	service, err = NewAwsBucket(&custom)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if created = service.(*awsBucket); created.maxFileSize != 10<<20 || created.cacheControl != "no-cache" {
+		t.Errorf("custom values were not kept: max file size %d, cache control %q", created.maxFileSize, created.cacheControl)
+	}
+
+	for _, size := range []int64{-1, maxFileSizeLimit + 1} {
+		invalid := valid
+		invalid.MaxFileSize = size
+		if _, err = NewAwsBucket(&invalid); err == nil {
+			t.Errorf("max file size %d must be refused", size)
+		}
 	}
 
 	tooLong := valid
@@ -353,5 +488,46 @@ func TestNewAwsBucketValidatesConfig(t *testing.T) {
 	noBucket.BucketName = ""
 	if _, err = NewAwsBucket(&noBucket); err == nil {
 		t.Error("an empty bucket name must be refused")
+	}
+}
+
+func TestNewAwsBucketCredentials(t *testing.T) {
+	// Isolates the default chain from the machine running the tests.
+	t.Setenv("AWS_CONFIG_FILE", t.TempDir()+"/config")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", t.TempDir()+"/credentials")
+	t.Setenv("AWS_ACCESS_KEY_ID", "ENVKEY")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "envsecret")
+
+	accessKey := func(configs BucketConfig) string {
+		t.Helper()
+		service, err := NewAwsBucket(&configs)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		cred, err := service.(*awsBucket).s3Client.(*s3.Client).Options().Credentials.Retrieve(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return cred.AccessKeyID
+	}
+
+	base := BucketConfig{BucketName: "olm-images", Region: "us-west-2"}
+	if got := accessKey(base); got != "ENVKEY" {
+		t.Errorf("without keys the default chain must be used, got %q", got)
+	}
+
+	static := base
+	static.AccessKey, static.SecretKey = "STATIC", "secret"
+	if got := accessKey(static); got != "STATIC" {
+		t.Errorf("the static keys must win over the default chain, got %q", got)
+	}
+
+	for name, configs := range map[string]BucketConfig{
+		"only access key": {BucketName: "olm-images", Region: "us-west-2", AccessKey: "STATIC"},
+		"only secret key": {BucketName: "olm-images", Region: "us-west-2", SecretKey: "secret"},
+	} {
+		if _, err := NewAwsBucket(&configs); err == nil {
+			t.Errorf("%s must be refused", name)
+		}
 	}
 }
